@@ -293,7 +293,7 @@
       "annotations": {
         "readOnlyHint": false,
         "destructiveHint": false,
-        "idempotentHint": false,
+        "idempotentHint": true,
         "openWorldHint": false
       },
       "inputSchema": {
@@ -2839,7 +2839,7 @@
       "description": "Change one test case. Only the fields you send change; omitted and null ones stay, except dependsOn, where null removes the prerequisite. Clear a text with an empty string and a list with []. To change steps read stepsText with get_test_case first and send the whole array back. Use bulk_update_cases for the status, priority or tags of many cases, and move_test_case for another suite. Returns the updated case with its shareUrl. The old state is kept as a version: see get_test_case_versions and restore_test_case_version. The edits one key makes to a case within half an hour are ONE version, so a restore takes all of them back.",
       "annotations": {
         "readOnlyHint": false,
-        "destructiveHint": false,
+        "destructiveHint": true,
         "idempotentHint": true,
         "openWorldHint": false
       },
