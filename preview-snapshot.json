@@ -34,7 +34,7 @@
     },
     {
       "name": "add_cases_to_execution",
-      "description": "Add individual test cases to a Manual Test Execution as a new named group. Unlike suites and Collections, loose cases have no identity of their own, so name is required and the group it creates is what appears in the execution; the call returns its groupId. caseIds are NUMERIC ids, never TC-numbers. Use add_suites_to_execution or add_collections_to_execution when the cases are already gathered into one of those. Cases from another project are skipped, and an empty result creates no group. Returns {added, skipped, groupId}.",
+      "description": "Add individual test cases to a Manual Test Execution as a new named group. Unlike suites and Collections, loose cases have no identity of their own, so name is required and the group it creates is what appears in the execution; the call returns its groupId. caseIds are NUMERIC ids, never TC-numbers. Use add_suites_to_execution or add_collections_to_execution when the cases are already gathered into one of those. Cases from another project are skipped, and an empty result creates no group. Returns {added, skipped, groupId, alreadyInExecution}. Repeated ids inside ONE call are deduped, so skipped counts those and the cross-project ones. Across calls they are NOT: putting the same case in two named groups is deliberate, because a group is a unit of work and running one case in a Chrome group and again in a Safari group is the point. That does mean a call you repeat because the first looked like it failed will add the case a second time and change the denominator of every rate on the execution - alreadyInExecution is how you can tell, counting how many of the ids you sent were already somewhere in this execution before the call. It is a signal, not a refusal: a non-zero value on a repeat you did not intend means call remove_source_from_execution with the groupId you just got back.",
       "annotations": {
         "readOnlyHint": false,
         "destructiveHint": false,
@@ -205,6 +205,33 @@
       }
     },
     {
+      "name": "bulk_delete_cases",
+      "description": "Archive up to 100 test cases in one call. This is the counterpart to create_test_cases: creating a suite costs one call, so undoing it should not cost one call per case. Takes NUMERIC case ids, never TC-numbers - a TC-number is a displayId and passing one would archive a different case, so an entry that is not numeric is refused naming its index. Duplicates are refused too, rather than reporting the same case deleted twice. The whole list is checked before anything is archived; if a case still fails while being removed, the error names its index and lists what was already archived, so you can resend the rest. Archive, not destroy: this is the same soft delete as delete_test_case, and the cases stay retrievable with includeDeleted and restorable in the UI. There is no tool that permanently removes a case.",
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "caseIds": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 100,
+            "items": {
+              "type": "integer"
+            },
+            "description": "Numeric case ids, the id field from list_test_cases or create_test_cases. Not TC-numbers."
+          }
+        },
+        "required": [
+          "caseIds"
+        ]
+      }
+    },
+    {
       "name": "bulk_update_cases",
       "description": "Update many test cases in one call - status, priority and tags - up to 100 at a time, all belonging to the same project. Returns updated, skipped, notFound and an errors array. Two different failure modes, and only one of them is all-or-nothing. Unknown or archived ids do NOT stop the batch: they land in notFound and in errors while every other case is still written, so read updated rather than treating the call as a whole. An unrecognised status or priority value, or ids spanning two projects, is rejected outright with nothing written. Each field is replace-all across the batch and there is no undo, so snapshot the current values with list_test_cases first if you may need to put them back.",
       "annotations": {
@@ -241,7 +268,7 @@
                 "items": {
                   "type": "string"
                 },
-                "description": "Tags to add to all cases"
+                "description": "Tags to add to every case, from the project vocabulary only. An unknown name is refused for the whole batch before any row is touched, so nothing lands half-applied - call list_tags first."
               },
               "removeTags": {
                 "type": "array",
@@ -257,6 +284,75 @@
         "required": [
           "caseIds",
           "updates"
+        ]
+      }
+    },
+    {
+      "name": "confirm_attachment",
+      "description": "Record an upload that has already been PUT to the URL create_attachment_upload returned. Until this succeeds the file is not attached to anything. It verifies the object is actually in storage at the size that was signed for, so it also tells you whether your PUT worked: 409 UPLOAD_NOT_FOUND means nothing arrived, 409 UPLOAD_SIZE_MISMATCH means what arrived is not what was authorised and it has been discarded, 410 means the upload was never issued or has expired and you should start again with create_attachment_upload. Safe to retry: calling it twice returns the same attachment rather than creating a second one, so re-run it if the response was lost. On a case step it also writes the image into the step text, which is what makes the attachment survive later edits.",
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "attachmentId": {
+            "type": "string",
+            "description": "The attachmentId create_attachment_upload returned."
+          }
+        },
+        "required": [
+          "attachmentId"
+        ]
+      }
+    },
+    {
+      "name": "create_attachment_upload",
+      "description": "Start an upload and get back a signed URL to PUT the file to. Use it for two things: a screenshot or diagram illustrating a step of a TEST CASE (pass caseId), and evidence for a step or a whole case run inside a Manual Test Execution (pass executionCaseId, the row UUID from get_execution_cases). Pass exactly one of them; passing both is rejected. YOU perform the upload yourself: send an HTTP PUT of the raw file bytes to the returned uploadUrl, with the same Content-Type you declared here. Content-Length is signed too and must be the exact byte count, which any normal client sets for you - curl needs --data-binary or -T, never -d, which mangles binary. Only those two are signed, so send them exactly; the ordinary extras a normal HTTP client adds, such as User-Agent, Accept and Host, are simply not part of the signature and do not break the upload. Then call confirm_attachment. Nothing is recorded until you do - an uploaded file with no confirm is invisible and is eventually swept. The URL expires in ten minutes and accepts exactly the number of bytes you declared in size, because that length is signed into it: a body of any other length is refused by storage with a signature error. Get size from the file on disk, do not estimate it. A case step takes images only, because the case editor renders them in an img tag; an execution result also takes video, text/plain, application/json (a HAR file), application/pdf and application/zip. stepIndex is 0-based; it is required for a case and optional for an execution result, where omitting it attaches to the whole case run, which is where a session video or a server log belongs. At most 10 attachments per step. If the answer is 501 DIRECT_UPLOAD_UNAVAILABLE the deployment cannot hand out signed URLs and this route is unusable there; say so rather than retrying. Read attachments back through get_execution_cases or get_test_case.",
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "caseId": {
+            "type": "integer",
+            "description": "Target a TEST CASE step. The numeric internal case id, never a TC-number. Mutually exclusive with executionCaseId."
+          },
+          "executionCaseId": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Target a Manual Test Execution result. The executionCaseId from get_execution_cases, not the case id. Mutually exclusive with caseId."
+          },
+          "stepIndex": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "0-based step index. Required with caseId. With executionCaseId, omit it to attach to the whole case run."
+          },
+          "filename": {
+            "type": "string",
+            "description": "File name as the reader should see it. No path, just the name."
+          },
+          "contentType": {
+            "type": "string",
+            "description": "MIME type of the file, e.g. image/png. Must match the Content-Type you send on the PUT."
+          },
+          "size": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Exact size of the file in bytes. Signed into the URL, so a mismatch is refused by storage."
+          }
+        },
+        "required": [
+          "filename",
+          "contentType",
+          "size"
         ]
       }
     },
@@ -297,19 +393,21 @@
           },
           "environment": {
             "type": "string",
-            "description": "Optional environment label (e.g. QA, Staging)"
+            "description": "Optional environment. Send the VALUE from the project vocabulary, never the label - call get_project to read them, because a project can rename a label to anything and the two then differ"
           },
           "assignedTo": {
             "type": "string",
-            "description": "Optional assignee user id (must be a project member)"
+            "description": "Optional assignee: user id or email. get_project lists the people who can be assigned under assignees."
           },
           "startDate": {
             "type": "string",
-            "description": "Optional ISO date"
+            "format": "date",
+            "description": "Optional start date (YYYY-MM-DD)"
           },
           "endDate": {
             "type": "string",
-            "description": "Optional ISO date (>= startDate)"
+            "format": "date",
+            "description": "Optional end date (YYYY-MM-DD), on or after startDate"
           },
           "releaseIds": {
             "type": "array",
@@ -328,7 +426,7 @@
     },
     {
       "name": "create_folder",
-      "description": "Create a folder or a suite in a project. Use type \"suite\" for a leaf that holds test cases, and \"folder\" for a container that holds other folders and suites. Omitting type gives \"folder\" at the root and \"suite\" when nested, which is usually what you want. Suites cannot be parents, so a suite always needs parentId. Returns the new folder id, its type, and its path. To read an existing one use get_folder; to list them use list_folders.",
+      "description": "Create a folder or a suite in a project. Use type \"suite\" for a leaf that holds test cases, and \"folder\" for a container that holds other folders and suites. Omitting type gives \"folder\" at the root and \"suite\" when nested, which is usually what you want. A SUITE CANNOT BE CREATED AT ROOT: it always needs a parentId, so building a new area from nothing is two calls, a folder and then a suite inside it. Suites also cannot be parents themselves. Returns success and a folder object carrying id, projectId, parentId, name, type, displayOrder, path, depth, casesCount, childFolderCount and timestamps - the id you want is at folder.id, not at the top level. To read an existing one use get_folder; to list them use list_folders.",
       "annotations": {
         "readOnlyHint": false,
         "destructiveHint": false,
@@ -424,7 +522,7 @@
     },
     {
       "name": "create_test_case",
-      "description": "Create a new test case in a test suite. Test cases MUST live inside a suite (not a bare folder). You can provide either: (A) a folderId pointing to an existing suite, or (B) a projectId with optional folderName/suiteName to auto-create the folder→suite hierarchy. If folderId points to a folder (not a suite), a suite is auto-created inside it. Returns the full created case object including shareUrl. Tags are auto-created if they do not exist. IMPORTANT: omit status and priority and the case takes whichever values THIS PROJECT marks as its defaults, which are Draft and Medium only until a project edits them. Call get_project to see what a given project uses.",
+      "description": "Create a new test case in a test suite. Test cases MUST live inside a suite (not a bare folder). You can provide either: (A) a folderId pointing to an existing suite, or (B) a projectId with optional folderName/suiteName to auto-create the folder→suite hierarchy. If folderId points to a folder (not a suite), a suite is auto-created inside it. Creating more than one case? Use create_test_cases instead - one call, and it checks the whole batch before writing anything. Returns the created case WITHOUT echoing back the description and steps you just sent: those were over half the response and you already have the text. stepCount confirms they landed, and get_test_case returns them in full. Tags must already exist in the project vocabulary; an unknown one is refused. IMPORTANT: omit status and priority and the case takes whichever values THIS PROJECT marks as its defaults, which are Draft and Medium only until a project edits them. Call get_project to see what a given project uses.",
       "annotations": {
         "readOnlyHint": false,
         "destructiveHint": false,
@@ -494,7 +592,7 @@
             "items": {
               "type": "string"
             },
-            "description": "Tags to assign to the case. New tags are auto-created."
+            "description": "Tags to assign, from the project vocabulary only. A name that is not in it is REFUSED, naming what is allowed - call list_tags to read them, and a new tag is created by a person in Settings -> Tags. Matching is case-insensitive and the stored casing wins. Omit this unless the user asked for tags: an unasked-for tag is noise a human then has to clean up by hand."
           },
           "dependsOn": {
             "type": "integer",
@@ -552,6 +650,143 @@
       }
     },
     {
+      "name": "create_test_cases",
+      "description": "Create up to 50 test cases in one call. Use this whenever you are authoring more than one: calling create_test_case in a loop is the most expensive thing on this surface, because each call pays a full request and response for a single case. Each entry takes the same fields create_test_case does, including folderId or projectId plus folderName/suiteName, so different cases may go to different suites in one batch. Titles and tags are checked across the WHOLE batch before anything is written, so a typo in either does not leave twenty-nine cases behind. Status and priority are NOT: they are settled per entry as it is created, because each entry resolves its own project, so a status the project does not define fails on that entry with the earlier ones already created. Call get_project once and send values from it, or omit both and take the project defaults. If a case still fails while being written, the error names its index and lists the ids already created, so you can resend the tail without duplicating the head. Entries are created in order, so several of them naming the same not-yet-existing folderName and suiteName resolve to one folder and one suite rather than racing into duplicates: you can send the whole batch with projectId and let it build the hierarchy once. The response is deliberately compact: id, caseNumber, displayId, title, stepCount and shareUrl per case, and nothing else. It does not echo your descriptions and steps back, and it does not return folder or project names; call get_test_case if you need the stored form of one.",
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "cases": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 50,
+            "description": "The cases to create. Each entry takes exactly the fields create_test_case takes.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "folderId": {
+                  "type": "string",
+                  "format": "uuid",
+                  "description": "Suite UUID to create this case in. Either this or projectId."
+                },
+                "projectId": {
+                  "type": "string",
+                  "format": "uuid",
+                  "description": "Project UUID, with folderName/suiteName, to auto-create the hierarchy."
+                },
+                "folderName": {
+                  "type": "string",
+                  "description": "Folder to find or create under projectId"
+                },
+                "suiteName": {
+                  "type": "string",
+                  "description": "Suite to find or create under the folder"
+                },
+                "title": {
+                  "type": "string",
+                  "description": "Case title. Required."
+                },
+                "description": {
+                  "type": "string",
+                  "description": "Optional description. Markdown is supported."
+                },
+                "steps": {
+                  "type": "array",
+                  "description": "Optional steps, each with action and expected. Markdown is supported.",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "action": {
+                        "type": "string"
+                      },
+                      "expected": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                },
+                "status": {
+                  "type": "string",
+                  "description": "Optional, from this project vocabulary. Omit for the project default."
+                },
+                "priority": {
+                  "type": "string",
+                  "description": "Optional, from this project vocabulary. Omit for the project default."
+                },
+                "tags": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "description": "From the project vocabulary only - a name that is not in it is REFUSED for the whole batch, naming what is allowed. Call list_tags and send names whose usableOnWrite is true; a name listed under unmanaged is in use on other cases but cannot be written to a new one. Matching is case-insensitive and the stored casing wins. Omit unless the user asked for tags: an unasked-for tag is noise a human then has to clean up by hand."
+                },
+                "customFields": {
+                  "type": "object",
+                  "description": "Custom field values as key-value pairs"
+                },
+                "dependsOn": {
+                  "type": "integer",
+                  "description": "Numeric case ID this case depends on"
+                },
+                "externalLinks": {
+                  "type": "array",
+                  "description": "External ticket links, inserted atomically with the case. For Jira pass the issue key or a /browse/ URL as externalId; other providers need externalUrl.",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "provider": {
+                        "type": "string",
+                        "pattern": "^[a-z][a-z0-9-]*$",
+                        "description": "Provider identifier, lowercase. Common: 'jira', 'linear', 'github', 'gitlab'."
+                      },
+                      "externalId": {
+                        "type": "string",
+                        "description": "External ticket key/number. For Jira, also accepts a full /browse/ URL."
+                      },
+                      "externalUrl": {
+                        "type": "string",
+                        "format": "uri",
+                        "description": "Full URL to the external ticket. Required for non-Jira providers; optional for Jira."
+                      },
+                      "externalTitle": {
+                        "type": "string"
+                      },
+                      "linkType": {
+                        "type": "string",
+                        "enum": [
+                          "covers",
+                          "tests",
+                          "blocks",
+                          "related",
+                          "defect",
+                          "custom"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "provider",
+                      "externalId"
+                    ]
+                  }
+                }
+              },
+              "required": [
+                "title"
+              ]
+            }
+          }
+        },
+        "required": [
+          "cases"
+        ]
+      }
+    },
+    {
       "name": "create_test_collection",
       "description": "Create a Test Collection and optionally add test cases to it. This is one Test Collection, NOT the top-level Executions-page container - use create_execution for that (an execution can then include this collection via add_collections_to_execution). Returns the created collection with count of added tests. Omit priority to default to \"medium\". A new Collection always starts at status not_started and there is no status argument here: use update_test_collection if it needs to start anywhere else, which is a second call.",
       "annotations": {
@@ -586,7 +821,7 @@
           "folderId": {
             "type": "string",
             "format": "uuid",
-            "description": "Folder UUID to place collection in (omit for root level)"
+            "description": "A folder of COLLECTIONS to place it in (omit for root level). Not one from list_folders: those hold cases, and the two trees are separate. The folderId of a collection from list_test_collections is one."
           },
           "priority": {
             "type": "string",
@@ -736,7 +971,7 @@
     },
     {
       "name": "export_report",
-      "description": "Generate a formatted report for a project. Supports summary, failures, trends, and release reports in markdown or JSON. Returns the report content as a string. The summary report carries a runs block of total, passed and failed, which counts LAUNCHES and does not add up: a launch stored as finished, running or interrupted is in total and in neither bucket, exactly as get_launches_statistics explains. It also carries a tests block of total, passed, failed, skipped, flaky and passRate, where passRate is (passed + flaky) / total: flaky counts as a pass because the test passed on a retry, and total excludes skipped, so passed + failed + flaky adds back to total and the figure can be checked by hand. It is floored to two decimals rather than rounded, so a period with a single failure never prints as a flat 100 - which also means it can sit a hundredth below the same rate from get_launches_statistics, which rounds. NOTE: reportType \"release\" requires the releaseId argument (get it from list_releases) and ignores days, since it covers everything linked to the release however old. It reports manualTesting with runCount, totalTests, passed, failed, blocked, inTesting and notExecuted, and automation with launchCount, totalTests, passedTests, failedTests, skippedTests, flakyTests and passRate.",
+      "description": "Generate a formatted report for a project. Supports summary, failures, trends, and release reports in markdown or JSON. Returns the report content as a string. The summary report carries a runs block of total, passed and failed, which counts LAUNCHES and does not add up: a launch stored as finished, running or interrupted is in total and in neither bucket, exactly as get_launches_statistics explains. It also carries a tests block of total, passed, failed, skipped, flaky and passRate, where passRate is (passed + flaky) / total: flaky counts as a pass because the test passed on a retry, and total excludes skipped, so passed + failed + flaky adds back to total and the figure can be checked by hand. It is floored to two decimals rather than rounded, so a period with a single failure never prints as a flat 100 - which also means it can sit a hundredth below the same rate from get_launches_statistics, which rounds. The failures report answers what has failed MOST in the window, which is not the same question as what is broken now: each row carries failureCount beside totalRuns, lastStatus and lastSeenAt, and lastStatus is the newest outcome for that test. A row with sixteen failures and lastStatus passed is already fixed, and quoting it as an open problem is the mistake this field exists to prevent - filter on lastStatus before escalating, and read failureCount as history. lastError is the message from the most recent FAILURE, so it stays populated on a row that has since gone green. IMPORTANT: days defaults to 7 here while get_launches_statistics and get_launches_trends default to 30 and run_health_check to 14, so two tools asked the same question about the same project answer about different windows - pass days explicitly whenever you put their numbers side by side. NOTE: reportType \"release\" requires the releaseId argument (get it from list_releases) and ignores days, since it covers everything linked to the release however old. It reports manualTesting with runCount, totalTests, passed, failed, blocked, inTesting and notExecuted, and automation with launchCount, totalTests, passedTests, failedTests, skippedTests, flakyTests and passRate.",
       "annotations": {
         "readOnlyHint": true,
         "destructiveHint": false,
@@ -791,7 +1026,7 @@
     },
     {
       "name": "get_case_execution_history",
-      "description": "Get how one manual test case has fared over time, across every Manual Test Execution and release it appeared in, newest first. Returns executions and summary. The headline figures are NESTED under summary, not at the top level: summary carries totalExecutions, executedCount, passed, failed, blocked, inTesting, notExecuted and passRate. totalExecutions counts memberships, including times the case was added and never run. executedCount is every row that has actually been touched, which INCLUDES rows still in_testing, so passed + failed + blocked + notExecuted can come to less than totalExecutions and the shortfall is inTesting. passRate is passed divided by executedCount, so an unfinished in_testing row sits in the denominator and drags the rate down. That denominator is not the one list_executions uses: its progress.passRate divides by the total case count, counting never-run cases against the rate, so the two figures share a name and are not comparable. Each row carries id, status, runId, runName, executedBy, executedAt, notes and source. source is a STRING, not an object: it reads either \"standalone\", and then the row also carries executionId and executionName as siblings, or \"release\", and then it carries releaseId, releaseName and releaseVersion instead. Compare it as a string - row.source === \"release\" - because row.source.type is undefined on every row and filters silently to nothing. A row whose source is release carries releaseId, releaseName and releaseVersion but no executionId, even though it does sit inside a Manual Test Execution. It can still be traced there, by either of two joins: the row id is the same value get_execution_cases returns as executionCaseId, and the row runId is the same value get_execution returns as sources[].id. Both joins run FROM an execution, though, and nothing takes a runId or an executionCaseId and hands back the execution holding it. Use get_release on the releaseId the row does carry and match against its linkedExecutions: list_executions has NO releaseId filter, and an unrecognised argument is ignored rather than rejected, so passing one there silently returns every execution in the project. IMPORTANT: limit bounds the summary as well as the list, so those figures describe the returned page rather than the whole window, and days defaults to 30, so a case last tested longer ago returns almost nothing and reads as never tested. Pass days explicitly; 365 is the ceiling, so for a case older than a year there is no way to ask for all of its history at once. This covers MANUAL results only: use get_test_history for an automated test across launches, and get_execution_cases for the rows inside one execution.",
+      "description": "Get how one manual test case has fared over time, across every Manual Test Execution and release it appeared in, newest first. Returns executions and summary. The headline figures are NESTED under summary, not at the top level: summary carries totalExecutions, executedCount, passed, failed, blocked, inTesting, notExecuted and passRate. totalExecutions counts memberships, including times the case was added and never run. executedCount is every row that has actually been touched, which INCLUDES rows still in_testing, so passed + failed + blocked + notExecuted can come to less than totalExecutions and the shortfall is inTesting. passRate is passed divided by executedCount, so an unfinished in_testing row sits in the denominator and drags the rate down. That denominator is not the one list_executions uses: its progress.passRate divides by the total case count, counting never-run cases against the rate, so the two figures share a name and are not comparable. Each row carries id, status, runId, runName, executedBy, executedAt, notes and source. source is a STRING, not an object: it reads either \"standalone\", and then the row also carries executionId and executionName as siblings, or \"release\", and then it carries releaseId, releaseName and releaseVersion instead. Compare it as a string - row.source === \"release\" - because row.source.type is undefined on every row and filters silently to nothing. A row whose source is release carries releaseId, releaseName and releaseVersion but no executionId, even though it does sit inside a Manual Test Execution. It can still be traced there, by either of two joins: the row id is the same value get_execution_cases returns as executionCaseId, and the row runId is the same value get_execution returns as sources[].id. Both joins run FROM an execution, though, and nothing takes a runId or an executionCaseId and hands back the execution holding it. Use get_release on the releaseId the row does carry and match against its linkedExecutions: list_executions has NO releaseId filter and now rejects the argument by name, so there is no way to narrow it that way at all. IMPORTANT: limit bounds the summary as well as the list, so those figures describe the returned page rather than the whole window, and days defaults to 30, so a case last tested longer ago returns almost nothing and reads as never tested. Pass days explicitly; 365 is the ceiling, so for a case older than a year there is no way to ask for all of its history at once. This covers MANUAL results only: use get_test_history for an automated test across launches, and get_execution_cases for the rows inside one execution.",
       "annotations": {
         "readOnlyHint": true,
         "destructiveHint": false,
@@ -876,7 +1111,7 @@
     },
     {
       "name": "get_execution",
-      "description": "Get one Manual Test Execution with everything attached to it. Returns execution (the container itself), sources (one entry per suite, Collection or case group added), releases, externalLinks, and progress. Each source carries id, name, sourceType, status and the case counts total, passed, failed, blocked, inTesting and notExecuted. Two traps in there. First, sources[].id is the id of the GROUP inside this execution, not the suite or Collection id you added: it is what remove_source_from_execution and set_execution_source_status take as runId. Second, execution.status and sources[].status come from two different vocabularies, execution_status and test_run_status, so not_executed and not_started are both correct in their own place; call get_project for the values a project actually uses. And both are SET BY A PERSON, not derived from the counts beside them: an execution can read passed with all four of its cases still not_executed, and a source can read completed with seven of seven unrun or blocked with nothing blocked. Never infer one from the other - read progress and the per-source counts for what actually happened. list_executions and get_release repeat these labels unchanged, so the same caution applies wherever they appear. progress carries the same counts across the whole execution PLUS passRate and completionRate, both whole percentages from 0 to 100. Their bases are not the same and the surprising one is passRate: it is passed divided by TOTAL, so every case not yet run counts against it and an execution with one pass, one failure and one unrun case reports 33 rather than 50. completionRate is (total - notExecuted) / total. The entries in sources carry the counts but not these two, so apply the same two formulas to a source if you need them per source. Use get_execution_cases for the individual case rows, which is also where report_case_result gets its executionCaseId, and list_executions to find an id.",
+      "description": "Get one Manual Test Execution with everything attached to it. Returns execution (the container itself), sources (one entry per suite, Collection or case group added), releases, externalLinks, and progress. Each source carries id, name, sourceType, status and the case counts total, passed, failed, blocked, inTesting and notExecuted. Two traps in there. First, sources[].id is the id of the GROUP inside this execution, not the suite or Collection id you added: it is what remove_source_from_execution and set_execution_source_status take as runId. Second, execution.status and sources[].status come from two different vocabularies, execution_status and test_run_status, so not_executed and not_started are both correct in their own place; call get_project for the values a project actually uses. And both roll automatically from the case results whenever anything is reported through report_case_result, using one ladder for the group and the execution, so the two agree with each other by construction. A status set by hand - in the UI, or through set_execution_source_status or update_execution - lasts until the next report on that group recomputes it. So a status can still disagree with the counts beside it, but only for an execution nobody has reported on since it was set that way: read progress and the per-source counts when you need what actually happened. list_executions and get_release repeat these labels unchanged, so the same caution applies wherever they appear. progress carries the same counts across the whole execution PLUS three whole percentages, and quoting the wrong one is the easy mistake here. passRate is passed divided by TOTAL, so every case not yet run counts against it: one pass, one failure and one unrun case reports 33. passRateOfExecuted is passed divided by the cases actually run, so the same execution reports 50; it is null while nothing has been run, because zero executed is no verdict rather than zero percent. completionRate is the share of cases that have FINISHED, meaning neither not_executed nor in_testing: a case someone has started and not concluded is not done, so an execution with one case still in testing never reads 100. A blocked case DOES count as finished - blocked is a verdict, reached and recorded, unlike in_testing which is the absence of one. That makes its denominator differ from passRateOfExecuted, which does count a started case as run. All three are null for an execution holding no cases at all. Say which one you are quoting. None of them is the autotest pass rate, which is a different formula - (passed + flaky) / total with skipped already out of total - so a manual execution and a launch reading \"80 percent\" are not comparable. The entries in sources carry the counts but not the rates, so apply the formulas yourself if you need them per source. progress and each source also carry casesChangedSince, the number of rows whose underlying case has been edited since it joined this execution - list_executions computes it identically, so the two agree. It is a staleness signal rather than a failure: the steps stored on a row are a snapshot taken when the case was added and are deliberately never re-synced, so a non-zero count means anyone testing from the library today would follow different instructions. Use get_execution_cases for the individual case rows, which is also where report_case_result gets its executionCaseId and where caseStepsChanged names WHICH rows are stale, and list_executions to find an id.",
       "annotations": {
         "readOnlyHint": true,
         "destructiveHint": false,
@@ -899,7 +1134,7 @@
     },
     {
       "name": "get_execution_cases",
-      "description": "List the individual case-run rows of a Manual Test Execution so you can report results against them. Returns each row with executionCaseId (a UUID, and the value report_case_result takes), caseId, caseNumber, title, group and groupId, sourceType, current status, the case-level result fields (notes, causedBy, durationMinutes, executedBy, executedAt), parentCases, the externalLinks of the case (Jira or Linear tickets, present only if you also hold integrations:read), and steps (0-based index, action, expected, current step status, issueDescription). groupId is the one to keep: it is what report_case_result wants when the same case sits in more than one source group, while group is only that group name. sourceType says whether the group came from a suite, a Test Collection or a bare set of cases. Note that the title field is called title here while get_case_execution_history calls the same thing caseTitle. caseId is null on rows whose underlying case has been deleted, so target those by executionCaseId, which is always present. executedBy here is the internal user UUID of whoever last recorded a result, not a name, and nothing on this surface resolves a user UUID - get_case_execution_history returns that same field for the same rows as an EMAIL ADDRESS, so call that one when you need to say who. It can be null even where executedAt is set, on seeded or imported results, and it records who last WROTE a result rather than who owns the case: a case row carries no assignee at all. durationMinutes is written only by report_case_result and has no control in the UI, so it is null on most rows. Everything report_case_result writes reads back here. Use after add_suites_to_execution, add_collections_to_execution or add_cases_to_execution, and before report_case_result. Supports paging and filtering by group, status or title.",
+      "description": "List the individual case-run rows of a Manual Test Execution so you can report results against them. Returns each row with executionCaseId (a UUID, and the value report_case_result takes), caseId, caseNumber, title, group and groupId, sourceType, current status, the case-level result fields (notes, causedBy, durationMinutes, executedBy, executedAt), parentCases, the externalLinks of the case (Jira or Linear tickets, present only if you also hold integrations:read), stepCount, and steps (0-based index, action, expected, current step status, issueDescription, attachments). THE THREE SWITCHES, because this is the heaviest response on the surface: stepCount is always there, so you never pull step text merely to count steps; includeStepText false keeps every step result and its issueDescription while dropping the authored action and expected prose, which is the mode for reading results back; includeSteps false drops the steps array altogether, and takes issueDescription with it; includeAttachmentUrls false, the default, leaves out the presigned links. Measured on a 20-case execution: includeStepText false cuts the response by about a quarter, and the status filter cuts it by about two thirds, so the filter is the bigger lever and the two together take it to under a third. But the filter takes one status, not a list, and a read filtered to failed does NOT tell you that blocked cases exist - so the cheapest read is also the one that hides work, and a coverage report built on it under-reports by construction. Read failed and blocked separately, or take the whole execution knowingly. groupId is the one to keep: it is what report_case_result wants when the same case sits in more than one source group, while group is only that group name. sourceType says whether the group came from a suite, a Test Collection or a bare set of cases. Note that the title field is called title here while get_case_execution_history calls the same thing caseTitle. caseId is null on rows whose underlying case has been deleted, so target those by executionCaseId, which is always present. executedBy is the user id of whoever last recorded a result, and executedByName says who that is: the name, or the email of a user without one, which is also what get_case_execution_history returns as executedBy. One exception, and it runs the other way: a case executed by the AI worker carries the literal ai-worker rather than a UUID, which resolves to no user, so get_case_execution_history answers null for exactly the rows where this field is the more informative of the two. Read it here and report it as it stands rather than as a person. It can be null even where executedAt is set, on seeded or imported results, and it records who last WROTE a result rather than who owns the case: a case row carries no assignee at all. durationMinutes is written only by report_case_result and has no control in the UI, so it is null on most rows. Each row also carries attachments, the evidence recorded against it. With steps included, a file belonging to a step appears on that entry of steps[] and only files documenting the whole case run sit in the row-level attachments array. With includeSteps false there is nowhere for a step file to hang, so every file comes back in that one array instead, each keeping its stepIndex - so the array means different things under the two settings and stepIndex is how you tell. An attachment carries id, filename, size, contentType and stepIndex always, and url only when you pass includeAttachmentUrls true. caseArchived flags a row whose case has been archived or removed from the library: delete_test_case archives rather than destroys, so such a row otherwise looks exactly like a live one and results keep accruing against a case that is no longer in the library. Report it rather than treating the row as current. caseStepsChanged flags a row whose underlying case has been edited since it joined this execution: the steps here are a snapshot taken at that moment and deliberately never re-synced, because that is what keeps a recorded result aligned with what was actually run. When it is true the tester is looking at an older version of the case than the one in the library, so say so rather than reporting the result as if it covered the current case. Everything report_case_result writes reads back here. Use after add_suites_to_execution, add_collections_to_execution or add_cases_to_execution, and before report_case_result. Supports paging and filtering by group, status or title.",
       "annotations": {
         "readOnlyHint": true,
         "destructiveHint": false,
@@ -937,6 +1172,21 @@
             "type": "integer",
             "minimum": 0,
             "default": 0
+          },
+          "includeSteps": {
+            "type": "boolean",
+            "default": true,
+            "description": "Set false to omit the steps array from every row. stepCount still tells you how many steps a case has. Evidence recorded against a step is not lost: it comes back in the row-level attachments array carrying its stepIndex. Note this also drops issueDescription, which is where a tester says WHY a step failed - if that is what you are after, keep includeSteps true and set includeStepText false instead."
+          },
+          "includeStepText": {
+            "type": "boolean",
+            "default": true,
+            "description": "Set false to keep every step but drop its authored action and expected prose, leaving index, status, issueDescription and attachments. This is the mode for reading results back: the prose is text you already have, while the reason a step failed is the thing you came for."
+          },
+          "includeAttachmentUrls": {
+            "type": "boolean",
+            "default": false,
+            "description": "Set true to add a presigned download url to each attachment. Off by default because a url runs about 2 KB and expires in an hour, while id, filename, size, contentType and stepIndex come back regardless - enough to see what evidence exists without paying for links you will not open."
           }
         },
         "required": [
@@ -946,7 +1196,7 @@
     },
     {
       "name": "get_feature_scan",
-      "description": "Get a comprehensive feature health scan by Jira issue key. Returns Jira context (summary, status, type, assignee), test coverage stats (case count, automation ratio, pass rate, risk score), linked test cases, and autotest results with recent run trends. UNITS: automationRatio, executionCoverage, autotestPassRate and manualPassRate are FRACTIONS from 0 to 1 here, so 0.2 means 20 percent. Every sibling answers in percent from 0 to 100 - get_coverage_gaps automationRate, run_health_check - so multiply before quoting one beside the other. IMPORTANT: each case row carries BOTH definitions of linked at once. automationStatus and linkedAutotestCount, and the automationRatio built from them, count only explicit links made with link_autotest_to_case, while the same row launches and lastAutotestResult also reflect a test bound by a [TC-N] title marker. So a row reading automationStatus manual with linkedAutotestCount 0 can sit beside passing automated launches: that case IS covered and was simply never linked explicitly. Read the row launches before calling a case uncovered, and treat automationRatio as a floor. Automatically detects issue hierarchy and aggregates child issues (2 levels deep: epic→story→subtask). Requires Jira to be connected to the organization.",
+      "description": "Get a comprehensive feature health scan by Jira issue key. Returns Jira context (summary, status, type, assignee), test coverage stats (case count, automation ratio, pass rate, risk score), linked test cases, and autotest results with recent run trends. UNITS: automationRatio, executionCoverage, autotestPassRate and manualPassRate are FRACTIONS from 0 to 1 here, so 0.2 means 20 percent. Every sibling answers in percent from 0 to 100 - get_coverage_gaps automationRate, run_health_check - so multiply before quoting one beside the other. IMPORTANT: each case row carries BOTH definitions of linked at once. automationStatus and linkedAutotestCount, and the automationRatio built from them, count only explicit links made with link_autotest_to_case, while the same row launches and lastAutotestResult also reflect a test bound by a [TC-N] title marker. So a row reading automationStatus manual with linkedAutotestCount 0 can sit beside passing automated launches: that case IS covered and was simply never linked explicitly. Read the row launches before calling a case uncovered, and treat automationRatio as a floor. Automatically detects issue hierarchy and aggregates child issues (2 levels deep: epic→story→subtask). IMPORTANT: this is the ONLY tool here that takes no projectId, and it is not project-scoped - it resolves across the whole ORGANIZATION, because a Jira issue legitimately covers work in several projects. So its totals are not any one project total and must never be quoted beside get_coverage_gaps or run_health_check as though they were: an epic here returned 46 cases of which 9 belonged to a different project. Every case row carries projectId and projectName, and the scope block names each project with its case count, so filter on those before quoting a figure. Requires Jira to be connected to the organization. Nothing on this surface produces a Jira key: get one from list_external_links on a case, execution, release or launch.",
       "annotations": {
         "readOnlyHint": true,
         "destructiveHint": false,
@@ -959,6 +1209,15 @@
           "jiraKey": {
             "type": "string",
             "description": "Jira issue key (e.g., PROJ-111). Can be any issue type - epics, stories, tasks, bugs, sub-tasks. Epics automatically aggregate all child issue data."
+          },
+          "detail": {
+            "type": "string",
+            "enum": [
+              "summary",
+              "full"
+            ],
+            "default": "summary",
+            "description": "How much history to return. \"summary\" keeps every count, coverage figure and per-case last result and omits the per-case launch and execution histories and the per-launch test lists, reporting what it dropped under truncated. \"full\" returns everything, which on an epic has measured over 70,000 characters and can exceed the tool result limit - ask for it only when you need one specific history, and prefer get_test_case, get_launch_tests or get_execution_cases for that."
           }
         },
         "required": [
@@ -968,7 +1227,7 @@
     },
     {
       "name": "get_folder",
-      "description": "Get one folder or suite by id. Returns id, name, type, parentId, projectId, projectName, path, depth, casesCount, childFolderCount, displayOrder, createdAt and updatedAt. casesCount counts cases DIRECTLY in this folder, so a container folder reports 0 however much sits beneath it; childFolderCount tells you whether that is the case. Set includeStats for a statistics object over the folder AND everything nested under it, which is where totalCases, automatedCases, automationRate, status and priority breakdowns, tag usage and time-based metrics live: expect statistics.totalCases to exceed casesCount. Cases whose status or priority is null are left out of those two breakdowns, so statusCounts and priorityCounts need not sum to totalCases, and the shortfall is the count of unset ones rather than an error. Set includeCases for the most recent cases directly in it, capped by casesLimit; they come back under recentCases, not cases. Every count here is of LIVE rows: archived cases and archived subfolders are excluded from casesCount, childFolderCount and the whole statistics object, so a suite reporting 45 can still answer with several times that through list_test_cases with includeDeleted. Use list_folders to see the tree or find an id; use this when you have one id and want detail.",
+      "description": "Get one folder or suite by id. Returns id, name, type, parentId, projectId, projectName, path, depth, casesCount, childFolderCount, displayOrder, createdAt and updatedAt. casesCount counts cases DIRECTLY in this folder, so a container folder reports 0 however much sits beneath it; childFolderCount tells you whether that is the case. Set includeStats for a statistics object over the folder AND everything nested under it, which is where totalCases, linkedCases, automatedCases, automationRate, status and priority breakdowns, tag usage and time-based metrics live. linkedCases were linked with link_autotest_to_case or in the page, which is what get_coverage_gaps and the automationStatus filter of list_test_cases count. automatedCases have results of an autotest from some launch, which is what the page shows and automationRate is built on. Neither holds the other: a link does not reach back to launches before it, so a case just linked reads linked and not automated until the next one, and a test that names its case itself, as [TC-30] in the title, makes it automated and not linked: expect statistics.totalCases to exceed casesCount. Cases whose status or priority is null are left out of those two breakdowns, so statusCounts and priorityCounts need not sum to totalCases, and the shortfall is the count of unset ones rather than an error. Set includeCases for the most recent cases directly in it, capped by casesLimit; they come back under recentCases, not cases. Every count here is of LIVE rows: archived cases and archived subfolders are excluded from casesCount, childFolderCount and the whole statistics object, so a suite reporting 45 can still answer with several times that through list_test_cases with includeDeleted. Use list_folders to see the tree or find an id; use this when you have one id and want detail.",
       "annotations": {
         "readOnlyHint": true,
         "destructiveHint": false,
@@ -1008,7 +1267,7 @@
     },
     {
       "name": "get_launch_tests",
-      "description": "Get every test inside one launch, with results, error messages and stack traces for the failures. IMPORTANT: rows are one per retry ATTEMPT, not one per test, so a retried test appears more than once and the row count can exceed the launch stats counts, while the stats on the launch itself count tests rather than attempts. Two traps follow, and both have produced a wrong count. First, testId is minted per ROW, so every attempt has a different one and deduplicating on testId still counts attempts: the identity of a test across its attempts is titlePath, optionally with filePath. Second, retry is 0-based but a retry:0 row is NOT guaranteed to exist - a launch can hold a retry:1 row whose first attempt was never stored - so counting rows where retry is 0 undercounts. Count distinct titlePath. Each row also carries status, previousStatus, durationMs, tags and errors. previousStatus reads superseded on an attempt a later one replaced, which looks like the clean way to filter, and is not: on a measured launch of 4472 rows, dropping the superseded ones left 4460 against 4457 real tests, because a retried attempt can carry its own earlier result there instead. The launch stats embedded in this response follow the same convention as everywhere else: total EXCLUDES skipped, so a launch with total 4417 and skipped 40 really does hold 4457 distinct tests, and passed counts first-time passes with flaky held separately. Use this once you have a launch id, which get_launches_statistics gives you; use get_test_history to follow one test across launches instead. For each failed test that has artifacts the response carries an attachments array of id, name, contentType, size and url. The url is fully qualified: if it is an API URL, fetch it with the same X-MCP-Key header you use for this server, while presigned storage URLs need no header. That is how you reach screenshots, traces, videos and source files when investigating a failure.",
+      "description": "Get every test inside one launch, with results, error messages and stack traces for the failures. IMPORTANT: rows are one per retry ATTEMPT, not one per test, so a retried test appears more than once and the row count can exceed the launch stats counts, while the stats on the launch itself count tests rather than attempts. Two traps follow, and both have produced a wrong count. First, testId is minted per ROW, so every attempt has a different one and deduplicating on testId still counts attempts: the identity of a test across its attempts is titlePath, optionally with filePath. Second, retry is 0-based but a retry:0 row is NOT guaranteed to exist - a launch can hold a retry:1 row whose first attempt was never stored - so counting rows where retry is 0 undercounts. Count distinct titlePath. Each row also carries status, previousStatus, durationMs, tags and errors, and a row that failed, timed out or was interrupted carries finalStatus, how that test ENDED in this launch: passed there means a flaky test, not a broken one. errors come back for failed rows only, so a row that timed out or was interrupted shows none even when one is stored. previousStatus reads superseded on an attempt a later one replaced, which looks like the clean way to filter, and is not: on a measured launch of 4472 rows, dropping the superseded ones left 4460 against 4457 real tests, because a retried attempt can carry its own earlier result there instead. The launch stats embedded in this response follow the same convention as everywhere else: total EXCLUDES skipped, so a launch with total 4417 and skipped 40 really does hold 4457 distinct tests, and passed counts first-time passes with flaky held separately. Use this once you have a launch id, which get_launches_statistics gives you; use get_test_history to follow one test across launches instead. Each row also carries attachmentCount, and for a failed test that has artifacts the response carries an attachments array of id, name, contentType and size. To read why a test failed pass includeAttachmentText: the text of its error-context.md and logs then comes in place, with nothing to download. Pass includeAttachmentUrls for a url to the screenshot, the trace or the video. Do either for one test rather than for a whole launch. The url is fully qualified: if it is an API URL, fetch it with the same X-MCP-Key header you use for this server, while presigned storage URLs need no header. A count without the array means that the test did not end failed (timedOut and interrupted keep only the count) or that the file is gone; say which, not that there was nothing. That is how you reach screenshots, traces, videos and source files when investigating a failure.",
       "annotations": {
         "readOnlyHint": true,
         "destructiveHint": false,
@@ -1036,11 +1295,21 @@
                 "interrupted"
               ]
             },
-            "description": "Filter by ATTEMPT-ROW status, not by how a test ended (default: all). A test that failed once and passed on retry still returns its failed row here, so counting the filtered rows, or even counting distinct titlePath over them, answers how many tests had this status at SOME attempt - never how many ended that way. A launch whose own stats.failed is 0 can return 15 failed rows across 13 titles. For tests that ENDED failed, fetch the rows unfiltered and keep the highest-retry row per titlePath, or read stats.failed on the launch itself."
+            "description": "Filter by ATTEMPT-ROW status, not by how a test ended (default: all). A test that failed once and passed on retry still returns its failed row here, so counting the filtered rows, or even counting distinct titlePath over them, answers how many tests had this status at SOME attempt - never how many ended that way. A launch whose own stats.failed is 0 can return 15 failed rows across 13 titles. For tests that ENDED failed, keep the rows whose finalStatus is failed, timedOut or interrupted and count distinct titlePath: stats.failed on the launch counts the same."
           },
           "search": {
             "type": "string",
             "description": "Search in test title path or file path"
+          },
+          "includeAttachmentText": {
+            "type": "boolean",
+            "default": false,
+            "description": "Set true to get the text of the Markdown and plain text files in place: error-context.md, logs. Up to 20,000 bytes of each (textTruncated marks a longer one) and ten files a call, error-context.md first (textOmitted marks the rest, so narrow the call to one test with search). textUnavailable means that the file is gone from the storage."
+          },
+          "includeAttachmentUrls": {
+            "type": "boolean",
+            "default": false,
+            "description": "Set true to add a download url to each attachment. Off by default, because a signed url is longer than all the rest of a row and expires in an hour; id, name, contentType and size come back regardless."
           },
           "includeErrors": {
             "type": "boolean",
@@ -1138,7 +1407,7 @@
     },
     {
       "name": "get_launches_trends",
-      "description": "Aggregate a project over a window: pass rate over time, the tests that fail most, the flaky ones, duration trends and the slowest tests. IMPORTANT: there is no single pass rate in this response. trends.passRate is a SERIES, one row per day, each carrying total_runs, passed_runs and pass_rate; to answer a question about the whole window you have to sum the daily totals yourself rather than average the daily rates, which would weight a quiet day the same as a busy one. And it is a rate over LAUNCHES that ended green, not over tests that passed, and the two differ widely; for the test-level figure use summary.testPassRate from get_launches_statistics. In the failing section, total_runs counts ATTEMPT ROWS rather than launches, so failure_rate is failed attempts over attempts and a test retried three times in one launch contributes three. That section ranks over the WHOLE window and says nothing about the present: a test that failed heavily early on and was fixed still tops the list, and no field in the row - there is no lastStatus and no lastSeen - reveals that it is green today. It answers what has failed most, never what is failing now; for that, read the newest launch with get_launch_tests. Flakiness is ranked by flip_count, the number of times a test changed result between consecutive ATTEMPTS, retries included, alongside instability_score which weighs how evenly it splits between pass and fail. Attempts, not launches: a test that fails twice and passes on the third try in every run scores high here while never once turning a launch red, and flip_count can exceed the number of launches in the window. Only passed and failed attempts are counted, so skipped and flaky rows are absent from both figures. For per-launch flipping, read get_test_history and group by runId. days defaults to 30, so a quiet project returns empty series, and the flaky, slowest and tests-by-tag sections are additionally capped at 90 days however much you pass, while the trend series itself honours the full range: so a 365-day call answers two different windows in one payload. Counts and rates in this response come back as STRINGS, total_runs as \"45\" and failure_rate as \"80.00\", so coerce them before comparing or summing. Use include[] to compute only the sections you need and topN to size the lists. Reach for get_launches_statistics to page through individual launches, and get_launch_tests when you have one launch.",
+      "description": "Aggregate a project over a window: pass rate over time, the tests that fail most, the flaky ones, duration trends and the slowest tests. The slowest section is ranked by AVERAGE duration, which is not the same question as what costs the most CI time: a 75-second test that ran once outranks one costing four minutes across eighteen runs. Each row also carries totalDurationMs, the sum over the window - sort by that when the question is pipeline cost. IMPORTANT: there is no single pass rate in this response. trends.passRate is a SERIES, one row per day, each carrying total_runs, passed_runs and pass_rate; to answer a question about the whole window you have to sum the daily totals yourself rather than average the daily rates, which would weight a quiet day the same as a busy one. And it is a rate over LAUNCHES that ended green, not over tests that passed, and the two differ widely; for the test-level figure use summary.testPassRate from get_launches_statistics. In the failing section, total_runs counts ATTEMPT ROWS rather than launches, so failure_rate is failed attempts over attempts and a test retried three times in one launch contributes three. That section ranks over the WHOLE window and says nothing about the present: a test that failed heavily early on and was fixed still tops the list, and no field in the row - there is no lastStatus and no lastSeen - reveals that it is green today. It answers what has failed most, never what is failing now; for that, read the newest launch with get_launch_tests. Flakiness is ranked by flip_count, the number of times a test changed result between consecutive ATTEMPTS, retries included, alongside instability_score which weighs how evenly it splits between pass and fail. Attempts, not launches: a test that fails twice and passes on the third try in every run scores high here while never once turning a launch red, and flip_count can exceed the number of launches in the window. Only passed and failed attempts are counted, so skipped and flaky rows are absent from both figures. For per-launch flipping, read get_test_history and group by runId. days defaults to 30, so a quiet project returns empty series, and the flaky, slowest and tests-by-tag sections are additionally capped at 90 days however much you pass, while the trend series itself honours the full range: so a 365-day call answers two different windows in one payload. Counts and rates are numbers. Use include[] to compute only the sections you need and topN to size the lists. Reach for get_launches_statistics to page through individual launches, and get_launch_tests when you have one launch.",
       "annotations": {
         "readOnlyHint": true,
         "destructiveHint": false,
@@ -1202,7 +1471,7 @@
     },
     {
       "name": "get_project",
-      "description": "Get a project's configuration: its meta, the system-field vocabularies it actually uses (statuses/priorities/environments), and its case custom-field definitions. Call this to discover the VALID status and priority values before setting any of them: case_status and case_priority (test cases), execution_status (a Manual Test Execution overall), test_case_execution_status (a case inside one), test_run_status (a source group or a Test Collection), release_status (releases) and test_environment. Every one of them is project-customizable, so never hardcode a value or assume the stock list. Each entry is { value, label, isDefault }: send the VALUE to other tools, never the label, and isDefault marks what a create tool will use when you omit the field. Returns { project, systemFields{ case_status, case_priority, execution_status, test_case_execution_status, test_run_status, release_status, test_environment }, customFields[] }.",
+      "description": "Get a project's configuration: its meta, the system-field vocabularies it actually uses (statuses/priorities/environments), and its case custom-field definitions. Call this to discover the VALID status and priority values before setting any of them: case_status and case_priority (test cases), execution_status (a Manual Test Execution overall), test_case_execution_status (a case inside one), test_run_status (a source group inside an Execution - NOT a Test Collection, whose status is a closed set of not_started, in_progress, completed, blocked enforced by the database and unaffected by anything a project configures here), release_status (releases) and test_environment. Every one of them is project-customizable, so never hardcode a value or assume the stock list. Each entry is { value, label, isDefault }: send the VALUE to other tools, never the label, and isDefault marks what a create tool will use when you omit the field. Returns { project, systemFields{ case_status, case_priority, execution_status, test_case_execution_status, test_run_status, release_status, test_environment }, customFields[], assignees[] }. assignees are the people a Manual Test Execution of this project can be assigned to, as { id, email, name }, at most 100: its active members, not the administrators of the organization. A key that may not read executions gets no assignees.",
       "annotations": {
         "readOnlyHint": true,
         "destructiveHint": false,
@@ -1258,7 +1527,7 @@
     },
     {
       "name": "get_test_case",
-      "description": "Get one manual test case in full: id, caseNumber, displayId, title, description, status, priority, tags, ordered steps, folderId/folderName, projectId/projectName, dependsOn, customFields, createdAt/updatedAt and a shareUrl for pasting into Slack or Jira. Optional flags add linkedAutotests (includeLinkedAutotests, default true), recentAutotestExecutions from CI runs (includeRecentExecutions) and an edit-history audit trail (includeHistory). Read-only; nothing is modified. caseId is the internal numeric id from list_test_cases / create_test_case, not a user-facing TC-N; the project is derived from the case. Choose list_test_cases instead to browse, filter or count many cases, or to turn a TC-N into an id - it returns summaries without steps, so use it to pick the case and this tool to read it. Choose get_case_execution_history instead for how the case has fared in Manual Test Executions over time (pass rate plus an execution timeline); includeRecentExecutions here reports automated CI results only. search_tests covers automated tests, which are separate records from manual cases. IMPORTANT if you plan to write back: description and steps are RICH TEXT and do not round-trip as they arrive. Both come back as arrays of formatting nodes rather than strings, and a step reads as title and expected while create_test_case and update_test_case take action and expected. So sending a step straight back sets the wrong field to the wrong type. Send plain strings or Markdown on write and the server converts them; to edit one step, rebuild the whole steps array from your own text, since steps is replace-all.",
+      "description": "Get one manual test case in full: id, caseNumber, displayId, title, description, status, priority, tags, ordered steps, folderId/folderName, projectId/projectName, dependsOn, customFields, createdAt/updatedAt, attachments (the images on the case steps, each with its stepIndex and an ABSOLUTE url - use that one when handing a link to a person or another system - but it is a presigned storage link valid for ONE HOUR, so paste it into a conversation someone will read now, not into a ticket someone opens tomorrow. Call this tool again for a fresh one. The steps themselves also carry the same image as an inline img node whose url is deliberately relative, because that is stored content the web app renders and a baked-in host would break the moment the domain changes; do not paste that one anywhere) and a shareUrl for pasting into Slack or Jira. An archived case opens too, with deleted true and deletedAt; it cannot be edited until a person restores it. Optional flags add linkedAutotests (includeLinkedAutotests, default true), recentAutotestExecutions from CI runs (includeRecentExecutions) and an edit-history audit trail (includeHistory). Read-only; nothing is modified. caseId is the internal numeric id from list_test_cases / create_test_case, not a user-facing TC-N; the project is derived from the case. Choose list_test_cases instead to browse, filter or count many cases, or to turn a TC-N into an id - it returns summaries without steps, so use it to pick the case and this tool to read it. Choose get_case_execution_history instead for how the case has fared in Manual Test Executions over time (pass rate plus an execution timeline); includeRecentExecutions here reports automated CI results only. search_tests covers automated tests, which are separate records from manual cases. IMPORTANT if you plan to write back: use stepsText, not steps. steps is RICH TEXT - an array of formatting nodes rather than strings, keyed title and expected where create_test_case and update_test_case take action and expected - so sending it straight back sets the wrong field to the wrong type. stepsText is the same steps as index, action and expected, which is exactly the shape update_test_case accepts, and it is MARKDOWN: for a step with no formatting it reads as ordinary text, and where the text contains something Markdown would otherwise eat, such as a literal asterisk or a Windows path, it carries a backslash escape that the write path removes again. Send it back unchanged and the case is unchanged; edit one entry and only that entry moves. Do NOT retype stepsText as prose to strip the escapes, and do not hand-write the inline images: an img node in a step is the only durable reference to an attachment, stepsText omits it, and update_test_case re-appends any image your Markdown does not carry. description is rich text too and has no text twin, so rebuild it from your own copy. steps is replace-all either way, so always send the whole array.",
       "annotations": {
         "readOnlyHint": true,
         "destructiveHint": false,
@@ -1323,7 +1592,7 @@
     },
     {
       "name": "get_test_history",
-      "description": "Get the history of one AUTOMATED test across launches, newest first. Returns executions and summary - the attempt rows are in executions, matching get_case_execution_history, and there is NO history key. The headline figures are NESTED under summary rather than at the top level: totalExecutions, passRate, flipCount and reliabilityStatus. titlePath takes ONE segment of the path - the argument is titlePath, not title - and matching is a case-insensitive substring, so it can hit many tests. The response says how many: matchedTests is the number of DISTINCT tests the substring found, matchedTitlePath is the one these figures describe (the most recently seen), and otherMatches lists up to ten of the rest. A common leaf title such as should reject unauthenticated request matches 25 tests in one project here. When matchedTests is above 1, narrow the substring before quoting anything: the summary describes matchedTitlePath alone, never the group. IMPORTANT: there is one row per retry ATTEMPT, not per launch, so a test retried three times inside one launch contributes three rows; the retry field is 0-based and tells them apart. Group by runId before quoting anything as a per-launch figure, because totalExecutions and passRate are attempt-level. Each row carries testId, titlePath, filePath, runId, runName, runStartedAt, runTags, status and durationMs. reliabilityStatus is derived from the pass ratio over the window and does NOT separate a test that fails every retry from one that passes on a later retry; read retry and flipCount together to tell broken from flaky. limit bounds the summary as well as the list, and days defaults to 30. search_tests will find a segment for you. Use get_case_execution_history for how a MANUAL case has fared, and get_launch_tests for every test inside one launch rather than one test across many.",
+      "description": "Get the history of one AUTOMATED test across launches, newest first. Returns executions and summary - the attempt rows are in executions, matching get_case_execution_history, and there is NO history key. The headline figures are NESTED under summary rather than at the top level: totalExecutions, passRate, flipCount and reliabilityStatus. titlePath takes ONE segment of the path - the argument is titlePath, not title - and matching is a case-insensitive substring, so it can hit many tests. The response says how many: matchedTests is the number of DISTINCT tests the substring found, matchedTitlePath is the one these figures describe (the most recently seen), and otherMatches lists up to ten of the rest. A common leaf title such as should reject unauthenticated request matches 25 tests in one project here. When matchedTests is above 1, narrow the substring before quoting anything: the summary describes matchedTitlePath alone, never the group. IMPORTANT: there is one row per retry ATTEMPT, not per launch, so a test retried three times inside one launch contributes three rows; the retry field is 0-based and tells them apart. Group by runId before quoting anything as a per-launch figure, because totalExecutions and passRate are attempt-level. Each row carries testId, titlePath, filePath, runId, runName, runStartedAt, runTags, status and durationMs. flipCount counts changes between consecutive attempts that passed or failed, in launches that ended so, exactly as flip_count of get_launches_trends does. reliabilityStatus is derived from the pass ratio over the window and does NOT separate a test that fails every retry from one that passes on a later retry; read retry and flipCount together to tell broken from flaky. limit bounds the executions list ONLY - the summary, including passRate, totalExecutions, flipCount, the durations and firstSeen, always describes the whole window, so it does not move when you page. days defaults to 30 and is what actually changes those numbers. search_tests will find a segment for you. Use get_case_execution_history for how a MANUAL case has fared, and get_launch_tests for every test inside one launch rather than one test across many.",
       "annotations": {
         "readOnlyHint": true,
         "destructiveHint": false,
@@ -1426,7 +1695,7 @@
     },
     {
       "name": "list_executions",
-      "description": "List Manual Test Executions for a project. Each row returns id, name, status, priority, environment, assignedTo, startDate, endDate, createdAt and progress. There is NO updatedAt on an execution, here or in get_execution, and startDate and endDate are planning dates a person types and are usually null - so createdAt cannot tell you when an execution was last worked on. For that, read get_execution_cases and take the newest executedAt across its rows. assignedTo is a bare user UUID that nothing on this surface resolves to a person. Use this to find an existing execution id before adding sources. progress carries every case bucket (passed/failed/blocked/inTesting/notExecuted, which sum to total) plus passRate and completionRate, both whole percentages from 0 to 100. passRate here is passed divided by TOTAL, so every case that has not been run yet counts against it and a young execution reads low through no fault of its results. That is a different denominator from get_case_execution_history, whose passRate divides by the rows actually executed, so do not compare the two numbers.",
+      "description": "List Manual Test Executions for a project. Each row returns id, name, status, priority, environment, assignedTo, startDate, endDate, createdAt and progress. There is NO updatedAt on an execution, here or in get_execution, and startDate and endDate are planning dates a person types and are usually null - so createdAt cannot tell you when an execution was last worked on. For that, read get_execution_cases and take the newest executedAt across its rows. assignedTo is a user id, and assignedUserEmail and assignedUserName beside it say who that is (null when nobody is assigned). Use this to find an existing execution id before adding sources. progress carries every case bucket (passed/failed/blocked/inTesting/notExecuted, which sum to total) plus passRate and completionRate, both whole percentages from 0 to 100. passRate here is passed divided by TOTAL, so every case that has not been run yet counts against it and a young execution reads low through no fault of its results. Beside it sits passRateOfExecuted, the same passes over the rows actually run, which is the denominator get_case_execution_history uses - so quote passRate for how the execution is going and passRateOfExecuted for how the testing is going, name which one you mean, and never compare one tool passRate against the other. progress also carries casesChangedSince, the number of rows whose underlying case has been edited since it joined this execution, computed the same way get_execution computes it so the two agree. It is a staleness signal, not a failure: the steps stored on a row are a snapshot taken when the case was added and are deliberately never re-synced, so a non-zero count means someone testing from the library today would follow different instructions. Read get_execution_cases and look for caseStepsChanged to see which rows.",
       "annotations": {
         "readOnlyHint": true,
         "destructiveHint": false,
@@ -1468,7 +1737,7 @@
     },
     {
       "name": "list_external_links",
-      "description": "List external ticket links for a given entity, optionally filtered by provider.",
+      "description": "List the external ticket links on one entity, optionally narrowed by provider. Returns them under a top-level data array - not a named collection, unlike its neighbours - each carrying id, entityType, the owning caseId or executionId or releaseId or launchId, provider, externalId, externalUrl, externalTitle, externalStatus, linkType, providerMetadata, createdAt and lastSyncedAt. Only the jira provider is refreshed from its tracker; every other provider stores exactly what add_external_link was given and never changes. An empty array means this entity has no links, and reading the links of a case additionally needs integrations:read - without that permission the call is refused rather than answering empty.",
       "annotations": {
         "readOnlyHint": true,
         "destructiveHint": false,
@@ -1595,8 +1864,31 @@
       }
     },
     {
+      "name": "list_tags",
+      "description": "List the tags a project can use. Tags are a CLOSED vocabulary, exactly as they are in the UI, where the case editor offers them from a list and a user cannot type a new one: create_test_case, update_test_case and bulk_update_cases refuse a name that is not here and tell you what is allowed. Call this before writing tags. Each entry carries name, description, color, caseCount (the number of cases in this project already carrying it, which is how you judge whether a tag is the established one or a near-duplicate) and usableOnWrite, which is the flag to test: true means you may send this name, false means you may not. The response also holds an unmanaged array: names sitting on cases with no dictionary row behind them, usually written before this rule existed. They still work on the cases that have them but appear nowhere in Settings -> Tags, so nobody can rename, recolour or delete them - report them if you see them rather than spreading them further. A genuinely new tag has to be created by a person in Settings -> Tags; there is no tool for it, on purpose.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Project UUID from list_projects"
+          }
+        },
+        "required": [
+          "projectId"
+        ]
+      }
+    },
+    {
       "name": "list_test_cases",
-      "description": "List test cases in a project with filtering and pagination. Can filter by folder, status, priority, tags, or a search query. The cases come back in an array called cases, the available status and priority values under meta, and the row count under pagination.total; there is no top-level total. Every row also carries createdAt and updatedAt, and updatedAt tracks edits to the case DEFINITION only: recording a manual result, or an automated test running against the case, does not move it, so updatedAt equal to createdAt means never edited rather than never used. There is no lastExecutedAt on a row - for when a case was last actually run, use get_case_execution_history for manual results or get_test_case with includeRecentExecutions for automated ones. Every case row also carries hasLinkedAutotests and linkedAutotestCount, which is the cheapest way to answer whether a case is automated - they count links made with link_autotest_to_case, the same narrow definition the automationStatus filter uses and the same one behind get_coverage_gaps summary and automationRate. Only the unlinkedAutotests section of that tool additionally treats a [TC-N] title marker as coverage. meta.availablePriorities can contain the entry custom, which is a marker rather than a priority a case can hold. Each case includes a shareUrl for sharing in Slack, Jira and the like. To resolve a user-facing TC-30 (a displayId) to its internal numeric id, pass search: \"TC-30\", since search matches the case number and accepts the TC- prefix, then read the matching case id.",
+      "description": "List test cases in a project with filtering and pagination. Can filter by folder, status, priority, tags, or a search query. The cases come back in an array called cases, the available status and priority values under meta, and the row count under pagination.total; there is no top-level total. Every row also carries createdAt and updatedAt, and updatedAt tracks edits to the case DEFINITION only: recording a manual result, or an automated test running against the case, does not move it, so updatedAt equal to createdAt means never edited rather than never used. There is no lastExecutedAt on a row - for when a case was last actually run, use get_case_execution_history for manual results or get_test_case with includeRecentExecutions for automated ones. Every case row also carries hasLinkedAutotests and linkedAutotestCount, which is the cheapest way to answer whether a case is automated - they count links made with link_autotest_to_case, the same narrow definition the automationStatus filter uses and the same one behind get_coverage_gaps summary and automationRate. Only the unlinkedAutotests section of that tool additionally treats a [TC-N] title marker as coverage. meta.availablePriorities is exactly what this project defines, whatever that is: one project here carries an entry called custom, added by a person in Settings, and it is settable like any other. Send a value from the list rather than judging a name. Each case includes a shareUrl for sharing in Slack, Jira and the like. To resolve a user-facing TC-30 (a displayId) to its internal numeric id, pass search: \"TC-30\", since search matches the case number and accepts the TC- prefix, then read the matching case id.",
       "annotations": {
         "readOnlyHint": true,
         "destructiveHint": false,
@@ -1633,7 +1925,7 @@
           },
           "search": {
             "type": "string",
-            "minLength": 2,
+            "minLength": 1,
             "description": "Search in case title, description, or case number"
           },
           "includeDeleted": {
@@ -1847,7 +2139,7 @@
     },
     {
       "name": "report_case_result",
-      "description": "Record the result of running one case inside a Manual Test Execution: set per-step pass/fail and/or the case status, atomically and idempotently. Target the case by executionCaseId (from get_execution_cases) OR by executionId + caseId (numeric; if the case is in several groups, pass groupId or use executionCaseId). A Test Collection is NOT an Execution, and the trap has a name: the per-case rows get_test_collection returns carry a field called executionId, which is the id of the row inside that Collection and is rejected here with Execution case not found. To record results against a Collection, add it to an Execution with add_collections_to_execution and use the rows get_execution_cases gives you. status: an explicit value (passed/failed/blocked/in_testing/not_executed), or \"auto\" to derive it from the steps (failed then blocked then in_testing then passed), or omit it to leave the case status unchanged (e.g. when only writing one step). steps[].status is one of not_executed/passed/failed/blocked/skipped; index is the 0-based position in the case steps. The containing source group's status auto-rolls from its cases' results, where EXECUTED means anything other than not_executed - so a case parked in_testing counts as executed, and the same is true of the completionRate get_execution reports. A group whose every case is in_testing therefore reads completed, and the execution reads 100 percent complete, while the work is still going on. The rule: all not_executed -> not_started, some executed -> in_progress, all executed -> blocked if the group contains a blocked case, else completed (test_run_status has no failed; failures show via the group's counters). An explicit set_execution_source_status override lasts until the next report on that group recomputes it. The status of the EXECUTION itself does not roll at all: it stays wherever it was until you move it with update_execution, so an execution whose cases have all been run can still read not_executed. Returns the case status, the group status, the steps written, and fresh execution progress.",
+      "description": "Record the results of running cases inside a Manual Test Execution: per-step pass/fail and the case status, atomically and idempotently. REPORT EVERY STEP YOU RAN, not just the case status. A case reported as one word says whether it failed and never where, and the step verdicts are the whole reason a human opens the result; the response counts what you left out in stepCount and stepsNotReported, and adds a warning naming the shortfall, so a report that skipped the steps is visible in its own answer. Nothing is refused for it - writing one step, or only the case status, stays legal - but a run that means to be evidence fills steps[]. TWO THINGS THAT SAVE MOST OF THE CALLS. First, one call writes the steps AND the case status together - pass steps[] with status \"auto\" and the case status is derived from them, so a case is one call, not two. Second, pass results[] to report a whole batch of cases in a single call; every entry takes the same fields as the single form and must belong to this same execution. Target one case by executionCaseId (from get_execution_cases) OR by executionId + caseId (numeric; if the case is in several groups, pass groupId or use executionCaseId). A Test Collection is NOT an Execution, and the trap has a name: the per-case rows get_test_collection returns carry a field called executionId, which is the id of the row inside that Collection and is rejected here with Execution case not found. To record results against a Collection, add it to an Execution with add_collections_to_execution and use the rows get_execution_cases gives you. status: an explicit value (passed/failed/blocked/in_testing/not_executed), or \"auto\" to derive it from the steps: any failed step makes the case failed, else any blocked step makes it blocked, else any step still not_executed makes it in_testing, else passed. A skipped step counts as nothing at all - it neither blocks a pass nor causes one - so a case whose every step is skipped reads passed, or omit it to leave the case status unchanged (e.g. when only writing one step). steps[].status is one of not_executed/passed/failed/blocked/skipped; index is the 0-based position in the case steps. The containing source group AND the execution itself both roll from one ladder on every report, so the two cannot disagree: nothing run yet is not_started / not_executed; anything still unrun or in_testing is in_progress / in_testing; once every case is finished, any failure makes it failed, else any block makes it blocked, else completed / passed. FINISHED means neither not_executed nor in_testing - a case someone has started but not concluded holds the group open rather than counting as done, and completionRate treats it the same way. A status set by hand, in the UI or through set_execution_source_status or update_execution, lasts until the next report on that group recomputes it. Returns the case status, the group status, the new execution status, the steps written, stepCount and stepsNotReported (steps still holding no verdict, counting not_executed as none), a warning whenever that is non-zero or when the case is set passed while one of its steps is failed or blocked, and fresh executionProgress carrying passRate (of the whole execution), passRateOfExecuted (of the cases actually run, null until something has been) and completionRate. Those two pass rates differ whenever anything is unrun, so name which one you are quoting. A batch answers with the same executionProgress plus results[] (one row per entry, each with ok and either its status or its error, plus stepCount and stepsNotReported), applied, failed, groups[], executionStatus and one warning covering every row that left steps unreported; a row set passed against its own steps carries its own warning.",
       "annotations": {
         "readOnlyHint": false,
         "destructiveHint": false,
@@ -1860,7 +2152,7 @@
           "executionCaseId": {
             "type": "string",
             "format": "uuid",
-            "description": "The case-run row UUID (from get_execution_cases). Preferred."
+            "description": "The case-run row UUID (from get_execution_cases). Unambiguous, and the one to use when you already hold the rows. If you do not, prefer executionId + caseId: fetching a page of rows purely to collect UUIDs costs more than the reporting call itself."
           },
           "executionId": {
             "type": "string",
@@ -1883,7 +2175,7 @@
           "steps": {
             "type": "array",
             "maxItems": 1000,
-            "description": "Per-step results to upsert.",
+            "description": "Per-step results to upsert. Send one entry per step you ran: a case reported without them records no evidence of where it broke, and the response says how many you left out.",
             "items": {
               "type": "object",
               "properties": {
@@ -1904,7 +2196,7 @@
                 },
                 "issueDescription": {
                   "type": "string",
-                  "description": "Optional note / issue / Jira link for a failed step"
+                  "description": "Optional note / issue / Jira link for a failed step. Omit it and the one already recorded stays while the step is still failed or blocked; an empty string clears it."
                 },
                 "parentCaseId": {
                   "type": "string",
@@ -1919,7 +2211,7 @@
           },
           "causedBy": {
             "type": "string",
-            "description": "Optional: which step or thing caused failure"
+            "description": "Optional: free text saying what caused the failure. It is prose for a human, NOT a reference the system resolves - if you write \"Step 3\" nothing links it to steps[].index 2, and the two number differently. To tie a reason to a step, put it in that step issueDescription."
           },
           "notes": {
             "type": "string",
@@ -1928,6 +2220,87 @@
           "durationMinutes": {
             "type": "integer",
             "description": "Optional: time spent, in minutes"
+          },
+          "results": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 100,
+            "description": "Report several cases in ONE call. Each entry takes the same fields as the single form. Every entry must belong to the same execution, and you must not combine this with the single form. An entry that cannot be RESOLVED - a case-run id that does not exist - or that fails validation is reported in its own row and skipped, and the rest still land: read applied, failed and results[].ok. A structurally broken entry is different and fails the WHOLE call before anything is written, because the batch cannot be trusted at all: an entry that is not an object, or that names no target, or a batch over the cap.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "executionCaseId": {
+                  "type": "string",
+                  "format": "uuid",
+                  "description": "The case-run row UUID (from get_execution_cases). Unambiguous, and the one to use when you already hold the rows. If you do not, prefer executionId + caseId: fetching a page of rows purely to collect UUIDs costs more than the reporting call itself."
+                },
+                "executionId": {
+                  "type": "string",
+                  "format": "uuid",
+                  "description": "Alternative to executionCaseId: the execution UUID (with caseId)."
+                },
+                "caseId": {
+                  "type": "integer",
+                  "description": "Alternative to executionCaseId: the numeric case id (with executionId)."
+                },
+                "groupId": {
+                  "type": "string",
+                  "format": "uuid",
+                  "description": "Optional: disambiguate when the case is in several source groups."
+                },
+                "status": {
+                  "type": "string",
+                  "description": "Case status from the project vocabulary, or \"auto\" to derive it from the steps in this same entry."
+                },
+                "steps": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "index": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "0-based step index into the case steps"
+                      },
+                      "status": {
+                        "type": "string",
+                        "enum": [
+                          "not_executed",
+                          "passed",
+                          "failed",
+                          "blocked",
+                          "skipped"
+                        ]
+                      },
+                      "issueDescription": {
+                        "type": "string",
+                        "description": "Optional: what went wrong at this step. Omit it and the one already recorded stays while the step is still failed or blocked; an empty string clears it."
+                      },
+                      "parentCaseId": {
+                        "type": "string",
+                        "description": "Optional: set for a prerequisite (parent) case step"
+                      }
+                    },
+                    "required": [
+                      "index",
+                      "status"
+                    ]
+                  }
+                },
+                "causedBy": {
+                  "type": "string",
+                  "description": "Optional: free text saying what caused the failure. It is prose for a human, NOT a reference the system resolves - if you write \"Step 3\" nothing links it to steps[].index 2, and the two number differently. To tie a reason to a step, put it in that step issueDescription."
+                },
+                "notes": {
+                  "type": "string",
+                  "description": "Optional free-text notes for the case run"
+                },
+                "durationMinutes": {
+                  "type": "integer",
+                  "description": "Optional: time spent, in minutes"
+                }
+              }
+            }
           }
         },
         "required": []
@@ -1935,7 +2308,7 @@
     },
     {
       "name": "run_health_check",
-      "description": "Get a holistic health assessment for a project: a composite score from 0 to 100 blending automation stability, coverage and manual execution. IMPORTANT: healthScore is NOT comparable BETWEEN projects. The composite weights automation 50 percent, coverage 30 and manual execution 20, then RENORMALISES over whichever of the three actually have data - so a project with no manual executions is scored out of the other two rather than penalised for the gap, and a project holding one test case can score 100 on coverage. A project can therefore outrank another while scoring worse on every dimension the two share. Compare subScores one dimension at a time and say which dimensions each project has. The status label, healthy or warning or critical, is banded straight off that same number and is exactly as incomparable, so do not rank by the word either. Quote healthScore only for one project against itself, and only across calls made with the SAME days and the same include[] - a narrower include[] drops dimensions out of the divisor and moves the score on its own - a wider window can catch work that adds a whole dimension to the renormalisation and move the score with no change in health. One project here scores 20 at 30 days and 21 at 90 purely because two manual executions came into view. The default is 14, so three calls with three windows give three rankings. It returns per-dimension subScores and sections for automation, whose three failure counts mean three different things: failedTests is tests that ENDED failed, consistentlyFailingCount is tests that failed at least three times and NEVER passed in the window, and flakyTestCount is distinct tests that both passed and failed. A test that recovers on retry belongs to the last of those and to none of the others. Its testPassRate counts flaky as a pass, so it is (passedTests + flakyResults) / totalTests, the same formula get_launches_statistics uses, and like that tool it answers null rather than 0 when the window held nothing. This section counts ONLY launches that ended passed or failed, while get_launches_statistics counts every launch in the window, so a launch stored as finished, running, interrupted, timedOut or completed contributes its tests there and not here. The difference between the two totalTests is exactly the tests inside those launches, and it reconciles to the launch: subtract them and the counts match. The rates still agree to about a decimal place because the excluded launches are usually small; the section reports BOTH flaky numbers because they are different units, flakyResults being flaky results and flakyTestCount being DISTINCT tests that both passed and failed over the window, which is what drives the flakiness penalty), testAssets (case and suite counts, status and priority breakdown - both count only cases that HAVE a value, with no residual bucket for the unset ones, so neither is guaranteed to sum to totalCases: in one project here byStatus accounts for 65 of 87 and byPriority for 70), coverage (automation rate and pass-rate trend), manualExecution (pass, fail, blocked, completion) and releases (status counts and active releases). IMPORTANT: days defaults to 14 here while get_launches_trends defaults to 30, so pass the same days to both before comparing their answers. Use include[] to limit which sections are computed. Reach for get_coverage_gaps when you want the specific cases and folders that lack automation rather than one score, and get_feature_scan when the scope is a single Jira issue.",
+      "description": "Get a holistic health assessment for a project: a composite score from 0 to 100 blending automation stability, coverage and manual execution. IMPORTANT: healthScore is NOT comparable BETWEEN projects. The composite weights automation 50 percent, coverage 30 and manual execution 20, then RENORMALISES over whichever of the three actually have data - so a project with no manual executions is scored out of the other two rather than penalised for the gap, and a project holding one test case can score 100 on coverage. A project can therefore outrank another while scoring worse on every dimension the two share. Compare subScores one dimension at a time and say which dimensions each project has. The status label, healthy or warning or critical, is banded straight off that same number and is exactly as incomparable, so do not rank by the word either. Quote healthScore only for one project against itself, and only across calls made with the SAME days and the same include[] - a narrower include[] drops dimensions out of the divisor and moves the score on its own - a wider window can catch work that adds a whole dimension to the renormalisation and move the score with no change in health. One project here scores 20 at 30 days and 21 at 90 purely because two manual executions came into view. The default is 14, so three calls with three windows give three rankings. It returns per-dimension subScores and sections for automation, whose three failure counts mean three different things: failedTests is tests that ENDED failed, consistentlyFailingCount is tests that failed at least three times and NEVER passed in the window, and flakyTestCount is distinct tests that both passed and failed. A test that recovers on retry belongs to the last of those and to none of the others. Its testPassRate counts flaky as a pass, so it is (passedTests + flakyResults) / totalTests, the same formula get_launches_statistics uses, and like that tool it answers null rather than 0 when the window held nothing. This section counts ONLY launches that ended passed or failed, while get_launches_statistics counts every launch in the window, so a launch stored as finished, running, interrupted, timedOut or completed contributes its tests there and not here. The difference between the two totalTests is exactly the tests inside those launches, and it reconciles to the launch: subtract them and the counts match. The rates still agree to about a decimal place because the excluded launches are usually small; the section reports BOTH flaky numbers because they are different units, flakyResults being flaky results and flakyTestCount being DISTINCT tests that both passed and failed over the window, which is what drives the flakiness penalty), testAssets (case and suite counts, status and priority breakdown - both count only cases that HAVE a value, with no residual bucket for the unset ones, so neither is guaranteed to sum to totalCases: in one project here byStatus accounts for 65 of 87 and byPriority for 70), coverage (automation rate and pass-rate trend), manualExecution (pass, fail, blocked, completion) and releases (status counts and active releases). IMPORTANT: days defaults to 14 here while get_launches_trends defaults to 30, so pass the same days to both before comparing their answers. Use include[] to limit which sections are computed. It also returns recommendations, each with priority and a short human message; a recommendation that has a concrete follow-up also carries nextCall, holding the tool to call, the exact arguments to pass it, sometimes a keep expression naming the rows to retain, and a note. Prefer nextCall over parsing the sentence: the message is written to be read in a dashboard card, while nextCall is the machine-readable half and is where the days, topN and filter values live. Both halves describe one action, so do not follow the message and the arguments separately. Reach for get_coverage_gaps when you want the specific cases and folders that lack automation rather than one score, and get_feature_scan when the scope is a single Jira issue.",
       "annotations": {
         "readOnlyHint": true,
         "destructiveHint": false,
@@ -2181,15 +2554,17 @@
           },
           "assignedTo": {
             "type": "string",
-            "description": "Assignee user id (must be a project member)"
+            "description": "Assignee: user id or email. get_project lists the people who can be assigned under assignees. An empty string unassigns."
           },
           "startDate": {
             "type": "string",
-            "description": "ISO date"
+            "format": "date",
+            "description": "Start date (YYYY-MM-DD). An empty string clears it."
           },
           "endDate": {
             "type": "string",
-            "description": "ISO date (>= startDate)"
+            "format": "date",
+            "description": "End date (YYYY-MM-DD), on or after startDate. An empty string clears it."
           },
           "releaseIds": {
             "type": "array",
@@ -2297,7 +2672,7 @@
     },
     {
       "name": "update_test_case",
-      "description": "Update an existing test case. Only provided fields are updated; omitted fields remain unchanged. Returns the full updated case object including shareUrl. TIP: Use get_test_case first to see current values.",
+      "description": "Update an existing test case. Only provided fields are updated; a field that is omitted or null stays as it is, except dependsOn, where null removes the prerequisite. Clear a text with an empty string and a list with []. Returns the full updated case object including shareUrl. TIP: Use get_test_case first to see current values.",
       "annotations": {
         "readOnlyHint": false,
         "destructiveHint": false,
@@ -2336,11 +2711,11 @@
                 }
               }
             },
-            "description": "Replace all steps with this array"
+            "description": "Replace all steps with this array. Any Manual Test Execution the case is already in keeps its OWN copy of the steps, taken when the case joined it, and that copy is deliberately not re-synced - so results already recorded stay aligned with what was actually run, and your edit does not reach them. get_execution_cases flags such a row with caseStepsChanged, and get_execution counts them as casesChangedSince. Rewriting a step as text keeps any image already attached to it: the image is re-appended at the end of that step, so nothing is lost, but it can move within the step. Send fewer steps than the case has and the images from the dropped ones land on the last step."
           },
           "status": {
             "type": "string",
-            "description": "New status. Typical values: Draft, Ready, Approved, Deprecated. Check list_test_cases meta.availableStatuses for project-specific values."
+            "description": "New status. The vocabulary is per-project: call get_project and send a value it lists. Do not send a name from memory - a stock-sounding value like Ready does not exist in every project and is refused."
           },
           "priority": {
             "type": "string",
@@ -2351,7 +2726,7 @@
             "items": {
               "type": "string"
             },
-            "description": "Replace all tags with this array"
+            "description": "Replace all tags with this array, from the project vocabulary only - an unknown name is refused naming what is allowed, so call list_tags first. Replace-all, so send the tags the case should end up with, not just the new ones. Tags already on the case are always accepted, including legacy ones with no dictionary row, so reading a case and writing it back never fails. Omit this unless the user asked to change tags."
           },
           "dependsOn": {
             "type": [
